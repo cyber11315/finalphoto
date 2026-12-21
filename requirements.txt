@@ -1,0 +1,4 @@
+streamlit>=1.50
+numpy
+opencv-python-headless>=4.8,<5
+matplotlib>=3.7
