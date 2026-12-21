@@ -1,5 +1,5 @@
 """影像處理工具箱 (Streamlit)
-功能：色彩空間與直方圖 / 自訂卷積濾波+PSNR / 邊緣偵測與二值化 / 形態學 / 人臉偵測與馬賽克
+功能：色彩空間與直方圖 / 色彩調整滑桿 / 自訂卷積濾波+PSNR / 邊緣偵測與二值化 / 形態學 / 人臉偵測與馬賽克 / DCT 數位浮水印
 """
 import os
 import tempfile
@@ -348,13 +348,251 @@ def page_face(img):
             "- 若模型無法載入，退回 Haar-Cascade（沒有真正的信心度）。")
 
 
+
+# ------------------------------------------------------------ 功能：色彩調整滑桿
+COLOR_DEFAULTS = {"ca_bright": 0, "ca_contrast": 1.0, "ca_r": 1.0, "ca_g": 1.0, "ca_b": 1.0, "ca_y": 0, "ca_u": 0, "ca_v": 0}
+
+
+def rgb_to_yuv_f(f):
+    r, g, b = f[..., 0], f[..., 1], f[..., 2]
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    u = -0.168736 * r - 0.331264 * g + 0.5 * b + 128
+    v = 0.5 * r - 0.418688 * g - 0.081312 * b + 128
+    return y, u, v
+
+
+def yuv_to_rgb_f(y, u, v):
+    r = y + 1.402 * (v - 128)
+    g = y - 0.344136 * (u - 128) - 0.714136 * (v - 128)
+    b = y + 1.772 * (u - 128)
+    return np.stack([r, g, b], axis=-1)
+
+
+def adjust_colors(img, bright, contrast, gr, gg, gb, dy, du, dv):
+    """順序：RGB 通道增益 -> 對比/亮度 -> YUV 偏移。"""
+    f = img.astype(np.float32) * np.array([gr, gg, gb], dtype=np.float32)
+    f = np.clip((f - 128.0) * contrast + 128.0 + bright, 0, 255)
+    y, u, v = rgb_to_yuv_f(f)
+    out = yuv_to_rgb_f(y + dy, u + du, v + dv)
+    return np.clip(out, 0, 255).round().astype(np.uint8)
+
+
+def _reset_color():
+    for k, v in COLOR_DEFAULTS.items():
+        st.session_state[k] = v
+
+
+def page_color_adjust(img):
+    for k, v in COLOR_DEFAULTS.items():
+        st.session_state.setdefault(k, v)
+    st.markdown("**1. 色彩調整參數滑桿**")
+    c1, c2, c3 = st.columns(3)
+    bright = c1.slider("亮度 (Bright)", -100, 100, key="ca_bright")
+    contrast = c2.slider("對比 (Contrast)", 0.0, 3.0, step=0.05, key="ca_contrast")
+    c3.write("")
+    c3.button("↩️ 全部重設", on_click=_reset_color)
+    c1, c2, c3 = st.columns(3)
+    gr = c1.slider("紅通道增益", 0.0, 2.0, step=0.05, key="ca_r")
+    gg = c2.slider("綠通道增益", 0.0, 2.0, step=0.05, key="ca_g")
+    gb = c3.slider("藍通道增益", 0.0, 2.0, step=0.05, key="ca_b")
+    c1, c2, c3 = st.columns(3)
+    dy = c1.slider("Y 亮度偏移", -100, 100, key="ca_y")
+    du = c2.slider("U 色度偏移", -100, 100, key="ca_u")
+    dv = c3.slider("V 色度偏移", -100, 100, key="ca_v")
+    out = adjust_colors(img, bright, contrast, gr, gg, gb, dy, du, dv)
+    show_pair(img, out, "調整後", "color_adjusted.png")
+    with st.expander("原理說明"):
+        st.markdown(
+            "- **處理順序**：RGB 各通道增益 → 對比與亮度 → 轉成 YUV 後加上 Y/U/V 偏移 → 轉回 RGB。\n"
+            "- **對比 / 亮度**：`out = (in − 128) × 對比 + 128 + 亮度`，以 128 為中心拉伸或壓縮強度。\n"
+            "- **YUV 偏移**：Y 偏移等同調整亮度；U 偏移讓影像偏黃/偏藍，V 偏移讓影像偏青/偏紅，"
+            "因為 U、V 只改變色度，不會改變亮度。\n"
+            "- 結果超出 0–255 的部分會被截斷（clip）。")
+
+
+# ------------------------------------------------------------ 功能：DCT 數位浮水印
+def _dct_matrix(n=8):
+    k = np.arange(n)
+    m = np.sqrt(2.0 / n) * np.cos(np.pi * (2 * k[None, :] + 1) * k[:, None] / (2 * n))
+    m[0, :] = np.sqrt(1.0 / n)
+    return m
+
+
+DCT_M = _dct_matrix()
+
+
+def block_dct(gray):
+    h, w = gray.shape
+    b = gray.astype(np.float64).reshape(h // 8, 8, w // 8, 8).transpose(0, 2, 1, 3)
+    return DCT_M @ b @ DCT_M.T
+
+
+def block_idct(c):
+    b = DCT_M.T @ c @ DCT_M
+    nbi, nbj = b.shape[:2]
+    return b.transpose(0, 2, 1, 3).reshape(nbi * 8, nbj * 8)
+
+
+def spectrum_image(c):
+    nbi, nbj = c.shape[:2]
+    m = np.log1p(np.abs(c)).transpose(0, 2, 1, 3).reshape(nbi * 8, nbj * 8)
+    return (255 * m / max(float(m.max()), 1e-6)).astype(np.uint8)
+
+
+def prepare_cover(img, max_side=640):
+    gray = to_gray(img)
+    h, w = gray.shape
+    if max(h, w) > max_side:
+        s = max_side / max(h, w)
+        gray = cv2.resize(gray, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
+    h, w = gray.shape
+    return gray[: h // 8 * 8, : w // 8 * 8]
+
+
+def make_logo_bits(text, upload_bytes, lh, lw):
+    """回傳 0/1 的浮水印位元矩陣，尺寸 (lh, lw)。"""
+    if upload_bytes is not None:
+        g = cv2.imdecode(np.frombuffer(upload_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if g is None:
+            raise ValueError("Logo 圖片無法解碼，請換一張。")
+        g = cv2.resize(g, (lw, lh), interpolation=cv2.INTER_AREA)
+        _, b = cv2.threshold(g, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return (1 - b if b.mean() > 0.5 else b).astype(np.uint8)  # 假設 Logo 為少數像素
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("請輸入浮水印文字。")
+    canvas = np.zeros((lh, lw), np.uint8)
+    font = cv2.FONT_HERSHEY_DUPLEX
+    (tw, th), _ = cv2.getTextSize(text, font, 1.0, 2)
+    scale = min(0.85 * lw / tw, 0.6 * lh / th)
+    thick = max(1, int(round(scale * 2)))
+    (tw, th), base = cv2.getTextSize(text, font, scale, thick)
+    cv2.putText(canvas, text, ((lw - tw) // 2, (lh + th) // 2), font, scale, 255, thick, cv2.LINE_AA)
+    return (canvas > 127).astype(np.uint8)
+
+
+def _keystream(key, shape):
+    return np.random.default_rng(int(key)).integers(0, 2, size=shape, dtype=np.uint8)
+
+
+def embed_watermark(cover, bits, key, delta, iters=6):
+    """每個 8x8 區塊的 DCT 係數 (u,v∈1..4) 以 QIM 嵌入 16 個位元。
+    因為輸出要取整數並截斷到 0–255（純黑/純白區域會被截斷而破壞係數），
+    所以重複「量化 → 反轉換 → 取整截斷」數次，讓嵌入值收斂。"""
+    h, w = cover.shape
+    nbi, nbj = h // 8, w // 8
+    scrambled = bits ^ _keystream(key, bits.shape)
+    b = scrambled.reshape(nbi, 4, nbj, 4).transpose(0, 2, 1, 3).astype(np.float64)
+    c0 = block_dct(cover.astype(np.float64) - 128.0)
+    g = cover.copy()
+    for _ in range(iters):
+        c = block_dct(g.astype(np.float64) - 128.0)
+        sub = c[:, :, 1:5, 1:5]
+        c[:, :, 1:5, 1:5] = np.round((sub - b * delta / 2) / delta) * delta + b * delta / 2
+        g = np.clip(block_idct(c) + 128.0, 0, 255).round().astype(np.uint8)
+    c_emb = block_dct(g.astype(np.float64) - 128.0)
+    return g, c0, c_emb
+
+
+def extract_watermark(g, key, delta, shape):
+    c = block_dct(g.astype(np.float64) - 128.0)
+    sub = c[:, :, 1:5, 1:5]
+    d0 = np.abs(sub - np.round(sub / delta) * delta)
+    d1 = np.abs(sub - (np.round((sub - delta / 2) / delta) * delta + delta / 2))
+    bit = (d1 < d0).astype(np.uint8)
+    nbi, nbj = bit.shape[:2]
+    bits = bit.transpose(0, 2, 1, 3).reshape(nbi * 4, nbj * 4)
+    return bits ^ _keystream(key, shape), c
+
+
+def attack_image(g, kind, param):
+    if kind == "JPEG 壓縮":
+        ok, buf = cv2.imencode(".jpg", g, [cv2.IMWRITE_JPEG_QUALITY, int(param)])
+        return cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+    if kind == "高斯雜訊":
+        noise = np.random.default_rng(0).normal(0, param, g.shape)
+        return np.clip(g.astype(np.float64) + noise, 0, 255).round().astype(np.uint8)
+    return g
+
+
+def page_watermark(img):
+    cover = prepare_cover(img)
+    h, w = cover.shape
+    if min(h, w) < 64:
+        st.warning("影像太小（短邊需至少 64 px），請換一張較大的圖片。")
+        return
+    lh, lw = h // 2, w // 2
+    c1, c2 = st.columns(2)
+    mode = c1.radio("浮水印來源", ["輸入文字（英數）", "上傳 Logo 圖片"], horizontal=True)
+    up = None
+    text = "ISU"
+    if mode == "輸入文字（英數）":
+        text = c2.text_input("浮水印文字", "ISU", max_chars=8)
+    else:
+        f = c2.file_uploader("Logo 圖片（深色圖案、淺色背景為佳）", type=ALLOWED, key="logo_up")
+        if f is None:
+            st.info("請上傳 Logo 圖片，或切換成「輸入文字」。")
+            return
+        up = f.getvalue()
+    c1, c2, c3 = st.columns(3)
+    delta = c1.slider("嵌入強度 Δ（越大越耐攻擊，畫質越差）", 10, 100, 40, step=5)
+    key_e = c2.number_input("加密金鑰（嵌入）", value=2026, step=1)
+    key_x = c3.number_input("解密金鑰（提取）", value=2026, step=1)
+    c1, c2 = st.columns(2)
+    kind = c1.selectbox("攻擊測試（模擬傳輸後的破壞）", ["無", "JPEG 壓縮", "高斯雜訊"])
+    param = 0
+    if kind == "JPEG 壓縮":
+        param = c2.slider("JPEG 品質", 10, 100, 80)
+    elif kind == "高斯雜訊":
+        param = c2.slider("雜訊標準差 σ", 1, 30, 5)
+    try:
+        bits = make_logo_bits(text, up, lh, lw)
+    except ValueError as e:
+        st.error(str(e))
+        return
+    g, c_orig, c_emb = embed_watermark(cover, bits, key_e, delta)
+    mse = float(np.mean((cover.astype(np.float64) - g.astype(np.float64)) ** 2))
+    psnr = float("inf") if mse == 0 else 10 * np.log10(255.0 ** 2 / mse)
+    g_atk = attack_image(g, kind, param)
+    got, _ = extract_watermark(g_atk, key_x, delta, bits.shape)
+    acc = float(np.mean(got == bits) * 100)
+    m1, m2 = st.columns(2)
+    m1.metric("嵌入後影像與原圖的 PSNR", "∞ dB" if np.isinf(psnr) else f"{psnr:.2f} dB")
+    m2.metric("提取浮水印的還原準確度", f"{acc:.2f} %")
+    fig, axs = plt.subplots(2, 3, figsize=(12, 6.2))
+    panels = [("1. f(x,y) Source (%dx%d)" % (w, h), cover), ("2. F(u,v) Block DCT Spectrum", spectrum_image(c_orig)),
+              ("3. w(x,y) Logo (%dx%d)" % (lw, lh), bits * 255), ("6. g(x,y) Image with Logo", g),
+              ("5. G(u,v) Embedded DCT Spectrum", spectrum_image(c_emb)), ("4. Extracted & Decrypted Logo", got * 255)]
+    for ax, (t, im) in zip(axs.ravel(), [panels[0], panels[1], panels[2], panels[3], panels[4], panels[5]]):
+        ax.imshow(im, cmap="gray", vmin=0, vmax=255)
+        ax.set_title(t, fontsize=10, fontweight="bold")
+        ax.axis("off")
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+    if key_e != key_x:
+        st.caption("⚠️ 解密金鑰與加密金鑰不同，提取結果會是雜訊，可用來示範金鑰的作用。")
+    download(g_atk if kind != "無" else g, "watermarked.png")
+    with st.expander("原理說明"):
+        st.markdown(
+            "- **區塊 DCT**：把灰階影像切成 8×8 區塊，每塊做二維離散餘弦轉換（DCT），得到頻率係數。\n"
+            "- **嵌入**：浮水印縮成原圖一半大小的黑白圖（每個 8×8 區塊剛好嵌入 4×4 = 16 位元）。"
+            "先用金鑰產生的偽隨機位元做 XOR 加密，再用 **QIM（量化索引調變）** 把位元藏進區塊中低頻係數 (u,v ∈ 1..4)："
+            "位元 0 量化到 Δ 的整數倍，位元 1 量化到整數倍再偏移 Δ/2。\n"
+            "- **提取**：對影像重新做區塊 DCT，判斷每個係數較接近哪一組量化點，得到位元後以同樣金鑰 XOR 解密。\n"
+            "- **評估**：PSNR 衡量嵌入造成的畫質損失；還原準確度 = 提取位元與原浮水印相同的比例。"
+            "Δ 越大越耐 JPEG 與雜訊攻擊，但 PSNR 越低。")
+
+
 # ------------------------------------------------------------ 主程式
 PAGES = {
     "🎨 色彩空間與直方圖": page_color,
+    "🎚️ 色彩調整滑桿": page_color_adjust,
     "🧮 自訂卷積濾波 + PSNR": page_filter,
     "✂️ 邊緣偵測與二值化": page_edge_binary,
     "🔧 形態學運算": page_morph,
     "🙂 人臉偵測與馬賽克": page_face,
+    "💧 DCT 數位浮水印": page_watermark,
 }
 
 
