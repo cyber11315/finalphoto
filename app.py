@@ -1,3 +1,6 @@
+"""影像處理工具箱 (Streamlit)
+功能：色彩空間與直方圖 / 自訂卷積濾波+PSNR / 邊緣偵測與二值化 / 形態學 / 人臉偵測與馬賽克
+"""
 import os
 import tempfile
 import urllib.request
@@ -364,8 +367,13 @@ def main():
         img = None
         if src == "內建範例圖":
             name = st.selectbox("範例圖", list(SAMPLES), key="sample")
-            with open(os.path.join(ASSETS, SAMPLES[name]), "rb") as f:
-                img = decode_image(f.read())
+            path = next((p for p in (os.path.join(ASSETS, SAMPLES[name]), os.path.join(HERE, SAMPLES[name]))
+                         if os.path.exists(p)), None)
+            if path is None:
+                st.error(f"找不到範例圖 {SAMPLES[name]}。請確認 GitHub 上有 assets 資料夾與範例圖，或改用「上傳我的圖片」。")
+            else:
+                with open(path, "rb") as f:
+                    img = decode_image(f.read())
         else:
             up = st.file_uploader("PNG / JPG / BMP", type=ALLOWED, key="upload")
             if up is not None:
